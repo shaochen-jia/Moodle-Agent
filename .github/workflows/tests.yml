@@ -28,3 +28,10 @@ jobs:
         # No network and nothing real is touched, so this needs no secrets
         # and no Moodle account.
         run: python tests/uat.py
+
+      - name: Whole syncs against a pretend Moodle
+        # Everything is on this machine: a small server, and the Edge that
+        # comes with it.
+        env:
+          PYTHONUTF8: "1"
+        run: python tests/e2e.py

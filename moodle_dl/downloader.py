@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
+import time
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 
@@ -90,8 +92,50 @@ def filename_from_response(resp, fallback_url: str) -> str:
     return sanitize(unquote(path.rsplit("/", 1)[-1]))
 
 
+# Moodle puts a revision number in the address of an activity's files and
+# raises it on every edit, so one file has many addresses over a semester.
+_REVISION = re.compile(r"(/content)/\d+/")
+_COUNTED = re.compile(r"/content/[1-9]\d*/")
+
+RECHECK_S = 20 * 3600  # ask about a file at most once a day
+
+
+def _write(path: Path, data: bytes) -> None:
+    """Write beside the target, then move into place.
+
+    A run that is killed half-way - shutting the lid is enough - otherwise
+    leaves a truncated file under the right name. For the manifest that means
+    forgetting everything; for a PDF, one that will not open.
+    """
+    part = path.with_name(path.name + ".part")
+    try:
+        _long(part).write_bytes(data)
+        os.replace(_long(part), _long(path))
+    except PermissionError:
+        # OneDrive or a virus scanner can hold the old copy open, which
+        # forbids replacing it but not writing to it.
+        _long(path).write_bytes(data)
+        _discard(part)
+    except OSError:
+        _discard(part)
+        raise
+
+
+def _discard(path: Path) -> None:
+    try:
+        _long(path).unlink()
+    except OSError:
+        pass
+
+
 class Manifest:
-    """Tracks what has already been downloaded so re-runs only fetch new files."""
+    """Tracks what has already been downloaded so re-runs only fetch new files.
+
+    Each entry: `path` and `size`; and since 0.7.0 `sha1` (as downloaded),
+    `seen` (the server's fingerprint), `file` (the address behind an activity
+    link), `checked` (when it was last asked about) and `volatile`. Every one
+    of the later fields can be missing, because older entries stay as they are.
+    """
 
     def __init__(self, path: Path):
         self.path = path
@@ -99,27 +143,95 @@ class Manifest:
         if path.exists():
             try:
                 self.data = json.loads(path.read_text(encoding="utf-8"))
-            except json.JSONDecodeError:
+            except ValueError:  # not JSON, or not text at all
                 self.data = {}
+            if not isinstance(self.data, dict):
+                self.data = {}
+        self._by_file = {self._identity(k): k for k in self.data}
 
     def key(self, url: str) -> str:
         return url.split("?")[0] if "pluginfile.php" in url else url
 
+    def _identity(self, key: str) -> str:
+        """The address without its revision number: which file, not which
+        version of it."""
+        return _REVISION.sub(r"\1/*/", key) if "pluginfile.php" in key else key
+
+    def entry(self, url: str) -> dict | None:
+        e = self.data.get(self.key(url))
+        return e if isinstance(e, dict) and isinstance(e.get("path"), str) \
+            and e["path"] else None
+
     def has(self, url: str) -> bool:
-        entry = self.data.get(self.key(url))
-        if not isinstance(entry, dict) or not entry.get("path"):
+        e = self.entry(url)
+        if e is None:
             return False  # missing or hand-edited entry: fetch it again
         # If the file was deleted locally, download it again.
-        return _long(Path(entry["path"])).exists()
+        return _long(Path(e["path"])).exists()
 
-    def add(self, url: str, path: Path, size: int) -> None:
-        self.data[self.key(url)] = {"path": str(path), "size": size}
+    def find(self, url: str) -> dict | None:
+        """The entry for this file, under this address or an earlier one."""
+        if self.has(url):
+            return self.entry(url)
+        if self.entry(url) is not None:
+            return None  # ours, and deleted: fetch it afresh
+        older = self._by_file.get(self._identity(self.key(url)))
+        return self.entry(older) if older and self.has(older) else None
+
+    def due(self, url: str) -> bool:
+        """Whether it is time to ask if this file was replaced."""
+        e = self.entry(url)
+        if e is None or e.get("volatile"):
+            return False
+        if "pluginfile.php" in url and _COUNTED.search(url):
+            return False  # a new version arrives under a new address
+        return not 0 <= time.time() - e.get("checked", 0) < RECHECK_S
+
+    def size_of(self, entry: dict) -> int:
+        """Size as downloaded. An activity link used to be stored with size 0;
+        the file it points at has the real one."""
+        if entry.get("size"):
+            return entry["size"]
+        return max((e.get("size") or 0 for e in self.data.values()
+                    if isinstance(e, dict) and e.get("path") == entry["path"]),
+                   default=0)
+
+    def link(self, url: str, entry: dict, **facts) -> None:
+        """Record that `url` leads to an entry's file, as of now. Not written
+        out on its own: a sync does this hundreds of times, then saves once."""
+        merged = {**entry, **{k: v for k, v in facts.items() if v}}
+        merged["checked"] = int(time.time())
+        self._put(self.key(url), merged)
+
+    def add(self, url: str, path: Path, size: int, sha1: str = "") -> None:
+        entry = {"path": str(path), "size": size}
+        if sha1:
+            entry["sha1"] = sha1
+        self._put(self.key(url), entry)
         self.save()
+
+    def forget(self, key: str) -> None:
+        self.data.pop(key, None)
+
+    def give_up(self, key: str, why: str) -> None:
+        """Leave something expensive alone for the rest of the day."""
+        self.data["tried:" + key] = {"why": why, "checked": int(time.time())}
+
+    def gave_up(self, key: str) -> str:
+        e = self.data.get("tried:" + key)
+        if isinstance(e, dict) \
+                and 0 <= time.time() - e.get("checked", 0) < RECHECK_S:
+            return e.get("why", "")
+        return ""
+
+    def _put(self, key: str, entry: dict) -> None:
+        self.data[key] = entry
+        self._by_file[self._identity(key)] = key
 
     def save(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.path.write_text(json.dumps(self.data, indent=2, ensure_ascii=False),
-                             encoding="utf-8")
+        _write(self.path, json.dumps(self.data, indent=2,
+                                     ensure_ascii=False).encode("utf-8"))
 
 
 def repair_names(root: Path, manifest: Manifest) -> list[tuple[Path, Path]]:
@@ -189,8 +301,15 @@ def unique_path(directory: Path, filename: str) -> Path:
 
 
 def save_response(resp, directory: Path, cfg: Config,
-                  manifest: Manifest, source_url: str) -> Path | None:
-    """Write a binary response to disk; returns the path or None if skipped."""
+                  manifest: Manifest, source_url: str,
+                  replaces: bool = False, body: bytes | None = None
+                  ) -> Path | None:
+    """Write a binary response to disk; returns the path or None if skipped.
+
+    `replaces` marks a newer version of a file we already hold. It gets the
+    date in its name rather than a bare "(1)", so the student can tell which
+    of the two to open.
+    """
     filename = filename_from_response(resp, source_url)
     ext = Path(filename).suffix.lower()
     if cfg.skip_extensions and ext in cfg.skip_extensions:
@@ -200,22 +319,32 @@ def save_response(resp, directory: Path, cfg: Config,
     if not cfg.download_videos and ext in VIDEO_EXTS:
         return None
     _long(directory).mkdir(parents=True, exist_ok=True)
-    body = resp.body()
+    if body is None:
+        body = resp.body()
+    sha1 = hashlib.sha1(body).hexdigest()
+
+    names = [filename]
+    if replaces:
+        p = Path(filename)
+        names.append(f"{p.stem} (updated {time.strftime('%Y-%m-%d')}){p.suffix}")
 
     # If this exact file is already on disk, adopt it instead of writing a
     # second copy. Without this, a lost or damaged manifest would refill the
     # folders with "name (1).pdf" duplicates.
-    target = directory / filename
-    if _long(target).exists():
-        try:
-            if _long(target).stat().st_size == len(body) \
-                    and _long(target).read_bytes() == body:
-                manifest.add(source_url, target, len(body))
-                return None
-        except OSError:
-            pass
+    for name in names:
+        target = directory / name
+        if _long(target).exists():
+            try:
+                if _long(target).stat().st_size == len(body) \
+                        and _long(target).read_bytes() == body:
+                    manifest.add(source_url, target, len(body), sha1)
+                    return None
+            except OSError:
+                pass
 
+    if replaces and _long(directory / filename).exists():
+        filename = names[1]
     path = unique_path(directory, filename)
-    _long(path).write_bytes(body)
-    manifest.add(source_url, path, len(body))
+    _write(path, body)
+    manifest.add(source_url, path, len(body), sha1)
     return path

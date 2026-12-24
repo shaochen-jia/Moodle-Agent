@@ -22,6 +22,16 @@ def _clean(text: str) -> str:
     return text
 
 
+def with_format(path_stem: Path, fmt: str) -> Path:
+    """The file a note is written to in one format.
+
+    Not `with_suffix`: that treats everything after the last dot as an
+    extension to replace, so "Week 3.1 Trees" and "Week 3.2 Graphs" were both
+    written to "Week 3.docx", and one transcript replaced the other.
+    """
+    return path_stem.with_name(f"{path_stem.name}.{fmt}")
+
+
 def write(path_stem: Path, markdown: str, formats=DEFAULT_FORMATS) -> list[Path]:
     """Write the same note in each requested format. Returns the files made.
 
@@ -30,7 +40,7 @@ def write(path_stem: Path, markdown: str, formats=DEFAULT_FORMATS) -> list[Path]
     """
     for fmt in FORMATS:
         if fmt not in formats:
-            stale = path_stem.with_suffix(f".{fmt}")
+            stale = with_format(path_stem, fmt)
             if stale.exists():
                 try:
                     stale.unlink()
@@ -40,15 +50,15 @@ def write(path_stem: Path, markdown: str, formats=DEFAULT_FORMATS) -> list[Path]
     written: list[Path] = []
     for fmt in formats:
         if fmt == "md":
-            p = path_stem.with_suffix(".md")
+            p = with_format(path_stem, "md")
             p.write_text(markdown, encoding="utf-8")
             written.append(p)
         elif fmt == "txt":
-            p = path_stem.with_suffix(".txt")
+            p = with_format(path_stem, "txt")
             p.write_text(_to_text(markdown), encoding="utf-8")
             written.append(p)
         elif fmt == "docx":
-            p = _to_docx(path_stem.with_suffix(".docx"), markdown)
+            p = _to_docx(with_format(path_stem, "docx"), markdown)
             if p:
                 written.append(p)
     return written
