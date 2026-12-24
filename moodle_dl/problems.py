@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import dataclasses
 
+from .report import redact
+
 ISSUES = "https://github.com/shaochen-jia/Moodle-Downloader/issues"
 
 
@@ -26,6 +28,7 @@ def diagnose(exc: BaseException | str) -> Problem:
     """Best explanation for a failure, with what to do about it."""
     details = f"{type(exc).__name__}: {exc}" if isinstance(exc, BaseException) \
         else str(exc)
+    details = redact(details)  # this text is made to be copied and posted
     low = details.lower()
     name = type(exc).__name__ if isinstance(exc, BaseException) else ""
 
@@ -85,9 +88,13 @@ def diagnose(exc: BaseException | str) -> Problem:
              "is installed."],
             details)
 
-    if any(s in low for s in ("err_name_not_resolved", "err_internet_disconnected",
-                             "err_connection", "err_network", "getaddrinfo",
-                             "failed to resolve", "no such host")):
+    if name == "Unreachable" or any(s in low for s in (
+            "err_name_not_resolved", "err_internet_disconnected",
+            "err_connection", "err_network", "err_empty_response",
+            "err_address_unreachable", "err_timed_out", "getaddrinfo",
+            "failed to resolve", "no such host", "stopped answering",
+            "econnrefused", "econnreset", "enotfound", "etimedout",
+            "eai_again", "enetunreach", "ehostunreach", "socket hang up")):
         return Problem(
             "Your computer could not reach Moodle.",
             ["Check you are online - open learning.monash.edu in your normal "

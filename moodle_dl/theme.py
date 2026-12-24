@@ -22,6 +22,7 @@ GHOST_HOVER = ("#F1EFEA", "#2F2F2D")
 
 SUCCESS = ("#3B9E6E", "#4FB985")
 DANGER = ("#C2452F", "#E1705C")
+WARNING = ("#B7791F", "#E0A84E")         # finished, with something missing
 
 # A failure needs its own surface, not just red text. A grey line in a corner
 # reading "something went wrong" was missed even by the person who wrote it.

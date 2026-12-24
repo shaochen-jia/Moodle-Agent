@@ -2,7 +2,7 @@
 
 [English](README.md) | **简体中文**
 
-![version](https://img.shields.io/badge/version-0.6.1-blue)
+![version](https://img.shields.io/badge/version-0.7.0-blue)
 ![platform](https://img.shields.io/badge/Windows-单文件%20免安装-success)
 ![python](https://img.shields.io/badge/python-3.10%2B-blue)
 ![license](https://img.shields.io/badge/license-MIT-green)
@@ -27,13 +27,15 @@ AI 的文本。
 | :-- | :-- | :-- |
 | 📂 **课件** | 每份讲义、习题、阅读材料和答案，归进 `Week 00` – `Week 12` | 不需要 |
 | 🕐 **补发的文件** | 课后三天才放出来的 tutorial 答案，自己就来了 | 不需要 |
+| ♻️ **换过的文件** | 老师换掉的文件，新版会放在旧版旁边，名字带日期：`Lecture 3 (updated 2027-03-08).pdf` | 不需要 |
 | 📝 **作业** | 每个作业的说明和评分标准各一个文件夹，外加一份含截止日期的考核索引 | 不需要 |
 | 🎧 **录像文字稿** | 课程录像转成可读文字——不下载视频本身 | 不需要 |
 | 🗒️ **每周小结** | 一份 `Week NN Summary`，告诉你**这周发生了什么**——来了哪些文件、录了哪些课、接下来要交什么 | 不需要 |
 | 🤖 **AI 摘要** | 每份文字稿上方多一段可直接拿来复习的摘要 | 一个 API key（[见下](#ai-摘要可选)） |
 | 🔒 **你的密码** | 程序永远看不到。登录发生在 Monash 自己的页面上 | 不需要 |
 
-**同一个文件永远不会下载两次。** 误删了，下次同步它会自己回来。程序换个位置放，
+**同一个文件不会下载两次，你的文件也不会被覆盖。** 误删了，下次同步它会自己
+回来。在 PDF 上做的标注一直都在，老师发了新版也不动你这份。程序换个位置放，
 设置也跟着走。
 
 ---
@@ -46,7 +48,9 @@ flowchart LR
     B --> C[爬完每个 section<br/>和子 section]
     C --> D{这个文件<br/>见过吗}
     D -- 没有 --> E[下载到对应的<br/>周文件夹]
-    D -- 见过 --> F[跳过]
+    D -- 见过 --> F{老师<br/>换过吗}
+    F -- 没换 --> K[跳过]
+    F -- 换了 --> E
     C --> G[找录像<br/>老师发布的 4 种方式]
     G --> H[字幕转成文字]
     H --> I[写周小结<br/>+ 可选 AI 摘要]
@@ -173,6 +177,7 @@ flowchart LR
 | only Gemini can watch a recording itself | 没字幕，而你当前的 AI 服务商看不了视频 | 不会——但换成 Gemini 就能拿到 |
 | the platform is rate-limiting us | YouTube 暂时把我们的地址挡了 | 会，下次同步 |
 | could not be reached | 网络或平台抽风 | 会，下次同步 |
+| too large for the AI to read | 没字幕，而且超过了 `max_transcribe_mb` 的大小上限 | 不会——但调高上限就能拿到 |
 | needs you to sign in to the video platform | Panopto 还要再登录一次 | 会，下次同步 |
 | queued for the next sync | 故意压着的，为了不超 YouTube 的限流 | 会，下次同步 |
 
@@ -216,6 +221,10 @@ flowchart LR
 **文件跑进 `_Other/` 了。**
 那个 section 的标题没匹配上任何一周——解决办法同上。
 
+**显示 “not fetched - will retry” 是什么意思？**
+同步完成了，但有几个文件没拿到，多半是网络断了一下。日志里会写明是哪几个，
+下次同步会自动补上，你不用做任何事。
+
 **我把 exe 挪了位置，自动同步就不动了。**
 把 Auto-sync 关掉再打开，重新登记新位置。
 
@@ -233,7 +242,8 @@ flowchart LR
 pip install -r requirements.txt
 python run.py            # 图形界面
 python run.py sync       # 无界面同步，可挂 cron 或计划任务
-python tests/uat.py      # 66 项验收检查——不联网，不碰任何真实数据
+python tests/uat.py      # 120 项验收检查——不联网，不碰任何真实数据
+python tests/e2e.py      # 用真浏览器对着一个假 Moodle 跑完整同步
 ```
 
 它通过 Playwright 驱动一个真实浏览器，优先用系统自带的 Edge 或 Chrome；

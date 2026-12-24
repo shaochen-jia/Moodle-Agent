@@ -16,7 +16,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 from . import documents
-from .downloader import sanitize
+from .downloader import Manifest, _long, sanitize
 from .session import MoodleSession
 
 TRANSCRIPT_DIR = "Transcripts"
@@ -36,6 +36,7 @@ DEFERRED = "deferred"    # held back on purpose to avoid a burst of requests
 # implies either: reading a video is a capability only some providers have,
 # so this one is fixed in the settings rather than by waiting.
 NO_READER = "no-video-reader"
+TOO_BIG = "too-big"      # over max_transcribe_mb, so the AI was not asked
 
 RETRYABLE = {BLOCKED, ERROR, SIGNIN, DEFERRED}
 
@@ -49,6 +50,8 @@ _REASON_TEXT = {
     DEFERRED: "queued for the next sync, to stay under YouTube's limits",
     NO_READER: "no captions, and only Gemini can watch a recording itself - "
                "switch the AI provider to Gemini to get this one",
+    TOO_BIG: "no captions, and too large for the AI to read - raise "
+             "max_transcribe_mb in config.yaml to allow it",
 }
 
 
@@ -349,12 +352,83 @@ def add_summary(path: Path, summary: str,
     documents.write(path.with_suffix(""), md, formats)
 
 
+def _head_of(stem: Path) -> str | None:
+    """The opening lines of a saved transcript, which name the recording it
+    came from. "" if it exists but cannot be read, None if there is none."""
+    exists = False
+    for fmt in ("txt", "md", "docx"):
+        p = _long(documents.with_format(stem, fmt))
+        if not p.exists():
+            continue
+        exists = True
+        try:
+            if fmt == "docx":
+                from docx import Document
+                return "\n".join(x.text for x in Document(str(p)).paragraphs[:12])
+            with open(p, encoding="utf-8") as f:
+                return f.read(4000)
+        except Exception:
+            continue
+    return "" if exists else None
+
+
+def _names(head: str, url: str) -> bool:
+    """Whether a transcript's opening lines refer to this recording."""
+    ids = panopto_ids(url)
+    mark = ids[1] if ids else youtube_id(url) or url.split("?")[0]
+    return mark in head
+
+
+def _free_stem(folder: Path, name: str, url: str) -> Path:
+    """Where to save this recording's transcript without losing another's.
+
+    Staff title recordings "Lecture" and "Seminar recording", several to a
+    week. The second used to be written straight over the first - and because
+    both were then on record as done, the first never came back.
+    """
+    stem, n = folder / name, 2
+    while (head := _head_of(stem)) is not None and not _names(head, url):
+        stem = folder / f"{name} ({n})"
+        n += 1
+    return stem
+
+
+def forget_overwritten(manifest: Manifest) -> int:
+    """Undo that for transcripts lost before 0.7.0.
+
+    Two recordings on record with one file between them means one was
+    overwritten. The file says whose it is; the others are dropped from the
+    record, so this sync fetches them again under a name of their own.
+    """
+    by_path: dict[str, list[str]] = {}
+    for key, entry in manifest.data.items():
+        if key.startswith("transcript:") and isinstance(entry, dict) \
+                and isinstance(entry.get("path"), str):
+            by_path.setdefault(entry["path"], []).append(key)
+    lost = 0
+    for path, keys in by_path.items():
+        if len(keys) < 2:
+            continue
+        p = Path(path)
+        head = _head_of(p.with_name(p.stem))
+        if not head:
+            continue  # gone or unreadable: no telling whose it was
+        for key in keys:
+            mark = key.removeprefix("transcript:").removeprefix("moodle:")
+            if mark not in head:
+                manifest.forget(key)
+                lost += 1
+    if lost:
+        manifest.save()
+    return lost
+
+
 def save_transcript(dest: Path, title: str, source: str, url: str,
                     text: str, summary: str = "",
                     formats=documents.DEFAULT_FORMATS) -> Path:
     folder = dest / TRANSCRIPT_DIR
     folder.mkdir(parents=True, exist_ok=True)
-    stem = folder / sanitize(title)
+    stem = _free_stem(folder, sanitize(title), url)
     header = (f"# {title}\n\n"
               f"*Transcript from {source} — [original recording]({url})*\n\n"
               f"---\n\n")
@@ -362,4 +436,4 @@ def save_transcript(dest: Path, title: str, source: str, url: str,
         header += (f"## Summary\n\n{summary}\n\n---\n\n"
                    f"## Full transcript\n\n")
     written = documents.write(stem, header + text + "\n", formats)
-    return written[0] if written else stem.with_suffix(".txt")
+    return written[0] if written else documents.with_format(stem, "txt")

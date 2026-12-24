@@ -3,12 +3,14 @@ from __future__ import annotations
 import json
 import sys
 import time
+from urllib.parse import urlparse
 
 from playwright.sync_api import BrowserContext, Page, sync_playwright
 
 from . import lock
 from .config import Config
 from .notify import notify
+from .report import HttpError, RequestFailed, SyncAborted, brief
 
 LOGIN_TIMEOUT_S = 10 * 60  # give the user 10 minutes to complete SSO + MFA
 
@@ -16,8 +18,26 @@ LOGIN_TIMEOUT_S = 10 * 60  # give the user 10 minutes to complete SSO + MFA
 # would only overwrite a fresher session held in the browser profile.
 SESSION_COOKIE_MAX_AGE_H = 12
 
+RETRY_WAITS_S = (1.5, 5.0)      # one dropped connection is not a missing file
+PAGE_TIMEOUT_MS = 30_000
+# Playwright's own limit is thirty seconds for the whole transfer, which a
+# hundred-megabyte reading on campus wifi does not make - so the same large
+# file failed on every sync, for ever.
+FILE_TIMEOUT_MS = 10 * 60_000
+# After this many requests in a row have failed for good, it is the connection
+# and not the files. Without a limit, an offline sync worked through hundreds
+# of items at half a minute each and then reported success.
+GIVE_UP_AFTER = 4
 
-class LoginRequired(RuntimeError):
+# Activities that lead out of Moodle on purpose
+_MAY_LEAVE = ("/mod/url/", "/mod/lti/")
+
+
+class Unreachable(SyncAborted):
+    """Moodle stopped answering part-way through."""
+
+
+class LoginRequired(SyncAborted):
     """Raised when a sync could not proceed because nobody logged in."""
 
 
@@ -46,6 +66,8 @@ class MoodleSession:
         self._pw = None
         self.ctx: BrowserContext | None = None
         self._holds_lock = False
+        self._failed_in_a_row = 0
+        self._heads_failed = 0
 
     def __enter__(self) -> "MoodleSession":
         if not lock.acquire("browser"):
@@ -303,12 +325,112 @@ class MoodleSession:
         """Snapshot the (now freshly used) session for the next run."""
         self._save_cookies()
 
-    def get_html(self, url: str) -> str:
-        resp = self.ctx.request.get(url)
+    def get_html(self, url: str, may_leave: bool = False) -> str:
+        """A page's HTML. `may_leave` is for links that go to other sites,
+        whose being down says nothing about Moodle."""
+        resp = self._request("get", url, PAGE_TIMEOUT_MS, theirs=may_leave)
         if not resp.ok:
-            raise RuntimeError(f"GET {url} -> HTTP {resp.status}")
+            raise HttpError(url, resp.status)
         return resp.text()
 
-    def get_raw(self, url: str):
-        """Return the APIResponse for a URL (follows redirects)."""
-        return self.ctx.request.get(url, max_redirects=10)
+    def get_raw(self, url: str, patient: bool = True):
+        """Return the APIResponse for a URL (follows redirects).
+
+        `patient` allows for a large file on a slow line. Without a sign that
+        anyone is answering, ten minutes is a long time to wait to be sure.
+        """
+        return self._request("get", url, FILE_TIMEOUT_MS if patient
+                             else PAGE_TIMEOUT_MS)
+
+    def head(self, url: str):
+        """What the server says about a file, without the file.
+
+        None if it could not be reached. Asked once, not retried: nobody
+        misses anything if this fails, and a real download follows it with
+        retries of its own.
+
+        Nor does it count towards giving up on Moodle. A firewall may drop
+        this kind of request and let every other through; then the app stops
+        asking, and only loses the ability to notice replaced files.
+        """
+        if self._heads_failed >= GIVE_UP_AFTER:
+            return None
+        try:
+            resp = self._request("head", url, PAGE_TIMEOUT_MS, waits=(),
+                                 counts=False)
+        except SyncAborted:
+            raise
+        except Exception:
+            self._heads_failed += 1
+            return None
+        self._heads_failed = 0
+        return resp
+
+    def _request(self, method: str, url: str, timeout_ms: int,
+                 waits: tuple | None = None, theirs: bool = False,
+                 counts: bool = True):
+        """One request, retried when the failure looks like a passing one."""
+        send = getattr(self.ctx.request, method)
+        if waits is None:
+            waits = () if theirs else RETRY_WAITS_S
+        counts = counts and not theirs
+        for attempt in range(len(waits) + 1):
+            last = attempt == len(waits)
+            try:
+                resp = send(url, max_redirects=10, timeout=timeout_ms)
+            except Exception as e:
+                if timeout_ms > PAGE_TIMEOUT_MS and "timeout" in str(e).lower():
+                    last = True  # ten minutes was the retry
+                if not last:
+                    time.sleep(waits[attempt])
+                    continue
+                # Its own words quote the request, cookies and all
+                e = RequestFailed(f"{brief(e)} ({url.split('?')[0]})")
+                if counts:
+                    self._count_failure(e)
+                raise e from None
+            if resp.status in HttpError.BUSY and not theirs:
+                if not last:
+                    time.sleep(max(waits[attempt], _asked_to_wait(resp)))
+                    continue
+                if counts:
+                    self._count_failure(HttpError(url, resp.status))
+                return resp
+            self._failed_in_a_row = 0
+            if self._signed_out(url, resp):
+                raise LoginRequired(
+                    "Your Moodle sign-in ended before the sync finished.")
+            return resp
+
+    def _count_failure(self, e: Exception) -> None:
+        self._failed_in_a_row += 1
+        if self._failed_in_a_row >= GIVE_UP_AFTER:
+            raise Unreachable(f"Moodle stopped answering: {e}") from None
+
+    def _signed_out(self, url: str, resp) -> bool:
+        """Whether a request for something in Moodle landed on a sign-in page.
+
+        That page is a perfectly good 200 with no course files on it, so a
+        session that ran out mid-sync used to read as a course with nothing
+        new in it.
+        """
+        base = self.cfg.base_url
+        if not url.startswith(base + "/"):
+            return False
+        path = url[len(base):]
+        final = resp.url or url
+        if final.startswith(base + "/"):
+            return final[len(base):].startswith("/login/") \
+                and not path.startswith("/login/")
+        if any(path.startswith(p) for p in _MAY_LEAVE):
+            return False
+        # Files may legitimately come from separate storage; a web page that
+        # is not on Moodle, in place of one that is, can only be the sign-in.
+        return "text/html" in resp.headers.get("content-type", "") \
+            and urlparse(final).netloc != urlparse(base).netloc
+
+
+def _asked_to_wait(resp) -> float:
+    """Retry-After, when the server gives one and it is worth sitting out."""
+    value = resp.headers.get("retry-after", "")
+    return min(float(value), 30.0) if value.isdigit() else 0.0

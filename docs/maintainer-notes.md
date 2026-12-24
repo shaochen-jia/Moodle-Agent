@@ -66,6 +66,17 @@ limit means what its name says.
 passcode with no caption endpoint. Staff sometimes paste the passcode into
 the link itself, which produces a broken address - it is split back out.
 
+**Two recordings can share a title.** "Lecture", twice in a week. The second
+transcript was written over the first and both were recorded as done, so the
+first never came back. `_free_stem` reads the opening lines of whatever is
+already there - they name the recording - and numbers the file if it belongs to
+another one. `forget_overwritten` undoes the old damage at the start of a sync:
+two recordings on record with one file between them means one was lost.
+
+**A title is not a file name.** `Path.with_suffix` takes everything after the
+last dot for an extension, so "Week 3.1 Trees" and "Week 3.2 Graphs" were both
+`Week 3.docx`. Use `documents.with_format`.
+
 ## AI
 
 **Verbatim transcription trips the recitation filter.** Gemini refuses with
@@ -81,13 +92,64 @@ later sync, because a transcript missing its summary is retried.
 **Pinned Gemini model names 404 or 429 on a free key.** The `-latest` aliases
 are the ones the free tier serves.
 
+## Noticing that a file was replaced
+
+The address on the course page does not change when staff replace a file, so
+"have I seen this address" is not enough. `fetch.py` asks about each file once
+a day with a `HEAD` request and compares the fingerprint. What took working
+out:
+
+- **Ask the file, not the activity.** `mod/resource/view.php` counts as the
+  student viewing it and shows in the unit's statistics. The `pluginfile.php`
+  address behind it does not. It is stored as `file` for that reason. Moodle
+  ignores the revision number in it, so an old address returns the current
+  file; a 404 means the file was renamed, and only then is the activity opened.
+- **A folder has a revision in every address.** Saving it changes all of them,
+  whether or not the files changed. `Manifest.find` matches on the address
+  without the revision, so the files that did not change are not fetched.
+- **A moved fingerprint is a reason to look, not a verdict.** Re-saving an
+  activity moves dates and not bytes. The contents decide, compared with what
+  was *downloaded* (`sha1`), not with what is on disk: a PDF the student has
+  highlighted is not an old version.
+- **Some files are generated per request** and differ every time. Two answers a
+  moment apart that disagree mark it `volatile`, and it is left alone.
+- **Never overwrite.** The new version gets the date in its name.
+
+`HEAD` also says what a link leads to before it is fetched. A lecture video
+behind an ordinary-looking link used to be downloaded whole at every sync and
+then discarded, because its name was only known once it had arrived.
+
+## A sync has three outcomes, not two
+
+It used to be "ok" or an exception. Everything that failed in between was
+printed and forgotten, so a sync that fetched nothing because the wifi was down
+was recorded as "no new files". `Report` collects those failures, and a run with
+any of them is "partial": amber, counted, retried in half an hour.
+
+- **A 404 on one file is not a failure.** Dead links are common and permanent;
+  counting them would leave every sync amber for the rest of the semester.
+- **A sign-in page is a perfectly good 200.** A session that ran out half-way
+  read as a course with nothing in it. `_signed_out` looks at where a request
+  ended up.
+- **Broad `except` blocks must let `SyncAborted` through.** Signed out,
+  unreachable and cancelled end the run; everything else belongs to one item.
+- **Playwright allows a request thirty seconds in all**, transfer included, so a
+  large file on slow wifi failed for ever. Files get ten minutes.
+
 ## Tests
 
 ```
 python tests/uat.py
+python tests/e2e.py
 ```
 
-Ninety-eight checks, no network, and it touches nothing real - `LOCALAPPDATA` is
+`e2e.py` runs whole syncs through a real browser against a small server that
+behaves like Moodle, and then misbehaves like it: replaced files, dropped
+connections, a session that ends half-way. Version 0.6.1 fails half of it. With
+`--exe` it does a sync with the packaged app instead, which is how a release is
+checked before it is published.
+
+`uat.py` is a hundred and twenty checks, no network, and it touches nothing real - `LOCALAPPDATA` is
 redirected to a temp folder at import time, so the lock file, settings and sync
 history all land there rather than in the copy you actually use. Exits non-zero
 on failure, so a hook or CI step can gate on it.
@@ -117,6 +179,12 @@ is no log box on that screen, so `_append_log` returned without doing
 anything and **the message was discarded entirely** - the app's own author
 could not tell what had failed. The Load button also sat reading "Loading..."
 for ever, because only the disabled state was reset, not the label.
+
+**The raw text is made to be posted in public, so it has to be clean.** When a
+request fails, Playwright's error quotes all of it, including the `cookie`
+header - and whoever holds the Moodle cookie is signed in as that student.
+`redact` runs on anything shown, saved or copied, and `MoodleSession._request`
+raises its own error in place of Playwright's.
 
 Three rules came out of it:
 

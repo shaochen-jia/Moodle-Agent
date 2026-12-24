@@ -295,7 +295,7 @@ class App(ctk.CTk):
         head = ctk.CTkFrame(card, fg_color="transparent", height=48)
         head.pack(fill="x", padx=18, pady=(14, 12))
         _label(head, "Moodle Downloader", size=16, bold=True).pack(side="left")
-        self.dot = _label(head, "●", size=11, color=t.SUCCESS)
+        self.dot = _label(head, "●", size=11, color=self._last_sync_color())
         self.dot.pack(side="left", padx=(12, 5))
         self.status_label = _label(head, self._last_sync_text(cfg), size=12,
                                    color=t.TEXT_SECONDARY)
@@ -393,13 +393,21 @@ class App(ctk.CTk):
     def _last_sync_text(self, cfg: Config) -> str:
         run = history.last()
         if run:
-            return "Last sync: " + history.describe(run).split("— ", 1)[-1] \
+            return "Last sync: " + history.describe(run, short=True)\
+                   .split("— ", 1)[-1] \
                    + time.strftime(" (%a %H:%M)", time.localtime(run["at"]))
         try:
             ts = cfg.manifest_path.stat().st_mtime
             return "Last synced " + time.strftime("%a %H:%M", time.localtime(ts))
         except OSError:
             return "Not synced yet"
+
+    def _last_sync_color(self):
+        """Green only when the last sync got everything. It used to be green
+        whatever had happened, which is the one thing a light must not be."""
+        status = (history.last() or {}).get("status", "ok")
+        return {"partial": t.WARNING, "login-needed": t.WARNING,
+                "error": t.DANGER}.get(status, t.SUCCESS)
 
     def _open_folder(self, cfg: Config) -> None:
         try:
@@ -478,7 +486,7 @@ class App(ctk.CTk):
             return
         if self.sync_btn.winfo_exists():
             self.sync_btn.configure(text="Sync now")
-        self.dot.configure(text_color=t.SUCCESS)
+        self.dot.configure(text_color=self._last_sync_color())
         try:
             cfg = load_config(self.config_path)
             self._render_stats(cfg)

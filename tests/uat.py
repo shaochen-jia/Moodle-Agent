@@ -33,6 +33,9 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
 
+# A Windows console may be unable to print an arrow; that is not a failure
+sys.stdout.reconfigure(errors="replace")
+
 # Redirect the per-user data directory before anything imports it. moodle_dl
 # resolves LOCALAPPDATA at call time, so setting it here is enough to keep the
 # suite out of the real app's lock file, settings and history. Without it, the
@@ -663,6 +666,207 @@ _line = history.describe({"at": 0, "status": "error",
                                     "Playwright Sync API inside the asyncio loop."})
 check("O4 a failed sync is described, not quoted",
       "Playwright" not in _line and "restarting" in _line, _line)
+
+print("\n=== P. Two recordings, one title ===")
+# "Lecture" twice in a week: the second transcript was written over the first,
+# and both were on record as done, so the first never came back.
+_w = TMP / "titles" / "Week 03"
+_yt = "https://youtu.be/{}".format
+_first = captions.save_transcript(_w, "Lecture", "YouTube", _yt("AAAAAAAAAAA"), "about trees")
+_second = captions.save_transcript(_w, "Lecture", "YouTube", _yt("BBBBBBBBBBB"), "about graphs")
+_texts = {p.name: p.read_text(encoding="utf-8")
+          for p in (_w / "Transcripts").glob("*.txt")}
+check("P1 the second recording gets a file of its own",
+      _first != _second and "trees" in _texts.get("Lecture.txt", "")
+      and "graphs" in _texts.get("Lecture (2).txt", ""), sorted(_texts))
+_again = captions.save_transcript(_w, "Lecture", "YouTube", _yt("AAAAAAAAAAA"), "about trees, again")
+check("P2 the same recording goes back to the same file", _again == _first,
+      str(_again.name))
+
+# Everything after the last dot was taken for a file extension.
+for _n, _id in ((1, "CCCCCCCCCCC"), (2, "DDDDDDDDDDD")):
+    captions.save_transcript(_w, f"Week 3.{_n} Part {_n}", "YouTube", _yt(_id), f"part {_n}")
+_dotted = sorted(p.name for p in (_w / "Transcripts").glob("Week*"))
+check("P3 a dot in the title is not a file extension",
+      _dotted == ["Week 3.1 Part 1.docx", "Week 3.1 Part 1.txt",
+                  "Week 3.2 Part 2.docx", "Week 3.2 Part 2.txt"], str(_dotted))
+_p = _w / "Transcripts" / "Week 3.1 Part 1.txt"
+captions.add_summary(_p, "the short version")
+check("P4 and adding a summary finds the same file again",
+      "the short version" in _p.read_text(encoding="utf-8")
+      and sorted(p.name for p in (_w / "Transcripts").glob("Week*")) == _dotted)
+
+# Transcripts already lost that way: two on record, one file.
+_mf = Manifest(TMP / "titles" / ".manifest.json")
+_mf.add("transcript:AAAAAAAAAAA", _first, 1)
+_mf.add("transcript:EEEEEEEEEEE", _first, 1)
+_mf.add("transcript:BBBBBBBBBBB", _second, 1)
+check("P5 a transcript overwritten earlier is fetched again",
+      captions.forget_overwritten(_mf) == 1 and not _mf.has("transcript:EEEEEEEEEEE"))
+check("P6 and the ones that survived are kept",
+      _mf.has("transcript:AAAAAAAAAAA") and _mf.has("transcript:BBBBBBBBBBB")
+      and captions.forget_overwritten(_mf) == 0)
+
+print("\n=== Q. Reading a recording Moodle hosts ===")
+# This path used two modules nobody had imported, so it failed for everyone
+# who had set up Gemini - and reported the recording as having no captions.
+from moodle_dl import main as _main  # noqa: E402
+
+
+class _Video:
+    ok, status = True, 200
+
+    def __init__(self, size):
+        self.size = size
+        self.headers = {"content-length": str(size), "content-type": "video/mp4"}
+
+    def body(self):
+        return b"\0" * self.size
+
+
+class _VideoSession:
+    def __init__(self, size):
+        self.size, self.fetched = size, 0
+
+    def head(self, url):
+        return _Video(self.size)
+
+    def get_raw(self, url, patient=True):
+        self.fetched += 1
+        return _Video(self.size)
+
+
+_heard = {}
+
+
+def _listen(path, mime):
+    _heard.update(path=path, mime=mime, there=path.exists())
+    return "what was said"
+
+
+_reader = types.SimpleNamespace(can_transcribe=True, available=False,
+                                transcribe_file=_listen)
+_vroot = TMP / "videos"
+_vcfg = cfg_for(_vroot, max_transcribe_mb=1)
+_unit = types.SimpleNamespace(code="FIT1")
+_vurl = "https://x/pluginfile.php/4/mod_resource/content/1/Lecture.mp4"
+
+
+def _read_videos(sess, manifest, missing):
+    return _main._transcribe_moodle_videos(
+        sess, _vcfg, manifest, _unit, _reader, missing,
+        {1: [("Lecture", _vurl, "")]})
+
+
+_vm = Manifest(_vcfg.manifest_path)
+_got = _read_videos(_VideoSession(1000), _vm, {})
+check("Q1 the AI is handed the recording", _got == 1 and _heard.get("there")
+      and _heard.get("mime") == "video/mp4", str(_heard))
+check("Q2 and the video is not kept", not _heard["path"].exists())
+check("Q3 a re-saved activity does not have it read again",
+      _vm.find("transcript:moodle:" + _vurl.replace("/content/1/", "/content/2/"))
+      is not None)
+
+_big, _missing = _VideoSession(3 * 1024 * 1024), {}
+_bm = Manifest(TMP / "big" / ".manifest.json")
+_read_videos(_big, _bm, _missing)
+check("Q4 one over the size limit is not downloaded to find that out",
+      _big.fetched == 0 and _missing[1][0][2] == captions.TOO_BIG, str(_missing))
+
+
+def _refuses(path, mime):
+    raise ai.AIError("no")
+
+
+_reader.transcribe_file = _refuses
+_sess, _missing = _VideoSession(1000), {}
+_fm = Manifest(TMP / "refused" / ".manifest.json")
+for _ in range(3):
+    _read_videos(_sess, _fm, _missing)
+check("Q5 one the AI cannot read is not fetched again at every sync",
+      _sess.fetched == 1 and len(_missing[1]) == 3, f"fetched {_sess.fetched} times")
+
+print("\n=== R. What goes into an error message ===")
+from moodle_dl.report import RequestFailed, brief  # noqa: E402
+
+# Word for word what Playwright says when a request is cut off.
+_raw = ("APIRequestContext.get: socket hang up\nCall log:\n"
+        "  - \u2192 GET https://x/course/view.php?id=1&sesskey=KEY123\n"
+        "    - accept: */*\n    - cookie: MoodleSession=SECRET123; other=SECRET9\n")
+_shown = diagnose(RuntimeError(_raw))
+check("R1 the text made for copying does not contain the sign-in cookie",
+      "SECRET" not in _shown.details and "KEY123" not in _shown.details
+      and "socket hang up" in _shown.details, _shown.details)
+history.record("error", detail=_raw)
+check("R2 nor does the saved history", "SECRET" not in json.dumps(history.load()))
+check("R3 the log gets one line", brief(RuntimeError(_raw))
+      == "APIRequestContext.get: socket hang up")
+check("R4 a dropped connection is described as one",
+      "could not reach Moodle" in _shown.title, _shown.title)
+
+
+class _Flaky:
+    """A connection that fails some number of times, then works."""
+
+    def __init__(self, failures):
+        self.failures, self.calls = failures, 0
+
+    def get(self, url, **kw):
+        self.calls += 1
+        if self.calls <= self.failures:
+            raise RuntimeError(_raw)
+        return types.SimpleNamespace(ok=True, status=200, url=url, headers={},
+                                     text=lambda: "page")
+
+
+def _session_over(conn):
+    s = _sess_mod.MoodleSession(types.SimpleNamespace(base_url="https://x"))
+    s.ctx = types.SimpleNamespace(request=conn)
+    return s
+
+
+_waits, _sess_mod.RETRY_WAITS_S = _sess_mod.RETRY_WAITS_S, (0, 0)
+try:
+    check("R5 a request that fails twice is tried a third time",
+          _session_over(_Flaky(2)).get_html("https://x/a") == "page")
+    _dead = _session_over(_Flaky(999))
+    _seen = []
+    for _ in range(_sess_mod.GIVE_UP_AFTER):
+        try:
+            _dead.get_html("https://x/a")
+        except Exception as e:
+            _seen.append(e)
+    check("R6 a dead connection ends the sync instead of failing item by item",
+          isinstance(_seen[0], RequestFailed)
+          and isinstance(_seen[-1], _sess_mod.Unreachable),
+          [type(e).__name__ for e in _seen])
+    check("R7 and none of those quote the request", "SECRET" not in repr(_seen))
+    _outside = _session_over(_Flaky(999))
+    _kinds = set()
+    for _ in range(9):
+        try:
+            _outside.get_html("https://x/mod/url/view.php?id=1", may_leave=True)
+        except Exception as e:
+            _kinds.add(type(e).__name__)
+    check("R8 dead links to other sites are not held against Moodle",
+          _kinds == {"RequestFailed"} and _outside.ctx.request.calls == 9, _kinds)
+finally:
+    _sess_mod.RETRY_WAITS_S = _waits
+
+print("\n=== S. A sync that did not get everything ===")
+_line = history.describe({"at": 0, "status": "partial", "new_files": 3,
+                          "missed": 3, "detail": "Lab sheet"})
+check("S1 it says what is missing and what happens next",
+      "3 new files" in _line and "Lab sheet and 2 more" in _line
+      and "try again" in _line, _line)
+_line = history.describe({"at": 0, "status": "partial", "new_files": 12,
+                          "missed": 3, "detail": "B" * 200}, short=True)
+check("S3 the dashboard header gets a line that fits it",
+      len(_line) < 70 and "3 not fetched" in _line, _line)
+_line = history.describe({"at": 0, "status": "partial", "new_files": 0,
+                          "missed": 1, "detail": "A" * 200})
+check("S2 a long name does not push the rest off the screen",
+      len(_line) < 120 and "try again" in _line, _line)
 
 shutil.rmtree(TMP, ignore_errors=True)
 print(f"\n==== {len(PASS)} passed, {len(FAIL)} failed ====")

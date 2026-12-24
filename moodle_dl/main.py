@@ -1,15 +1,19 @@
 ﻿from __future__ import annotations
 
 import re
+import tempfile
 from pathlib import Path
+from urllib.parse import urlparse
 
 from . import ai, captions, history, lock, structure
 from .courses import get_sesskey
 from .config import Config, Unit
 from .notify import notify
-from .downloader import Manifest, repair_names, sanitize, save_response
+from .downloader import Manifest, repair_names, sanitize
+from .fetch import Result, fetch_file
 from .folders import init_folders, unit_dir, week_dir
 from . import notes
+from .report import HttpError, Report, SyncAborted, brief, is_final
 from .scraper import (ASSESS_MODS, LINK_MODS, Activity, SectionInfo,
                       extract_media_urls, extract_pluginfile_links,
                       find_section_links, match_week, parse_section_page)
@@ -23,6 +27,10 @@ _DUE_RE = re.compile(r"<strong>\s*Due:\s*</strong>\s*([^<]+)")
 MAX_SECTIONS = 120     # safety cap on crawled section numbers
 SEED_SECTIONS = 8      # always try section 0..7 even if not linked anywhere
 MAX_FOLLOW_DEPTH = 2   # how far to chase a video through wrapper pages
+
+
+# A recording Moodle hosts itself: (name, address, the page it is embedded in)
+Video = tuple[str, str, str]
 
 
 class YouTubeBudget:
@@ -45,10 +53,11 @@ class YouTubeBudget:
 
 
 def crawl_sections(sess: MoodleSession, cfg: Config, unit: Unit,
-                   pending: dict[int, list[str]] | None = None
-                   ) -> dict[int, SectionInfo]:
+                   pending: dict[int, list[str]] | None = None,
+                   report: Report | None = None) -> dict[int, SectionInfo]:
     """Fetch the course page and every section page, following subsection
     links, and merge what we learn about each section."""
+    report = report if report is not None else Report()
     course_url = f"{cfg.base_url}/course/view.php?id={unit.course_id}"
     infos: dict[int, SectionInfo] = {}
 
@@ -63,7 +72,8 @@ def crawl_sections(sess: MoodleSession, cfg: Config, unit: Unit,
 
     html = sess.get_html(course_url)
     merge(parse_section_page(html, cfg.base_url), own_number=None)
-    queue = set(range(SEED_SECTIONS)) | find_section_links(html, unit.course_id)
+    linked = find_section_links(html, unit.course_id)
+    queue = set(range(SEED_SECTIONS)) | linked
     visited: set[int] = set()
 
     while queue:
@@ -71,10 +81,20 @@ def crawl_sections(sess: MoodleSession, cfg: Config, unit: Unit,
         visited.add(n)
         try:
             page = sess.get_html(f"{course_url}&section={n}")
-        except Exception:
-            continue  # hidden / orphaned section numbers 404 - that's fine
-        queue |= {k for k in find_section_links(page, unit.course_id)
-                  if k not in visited and k <= MAX_SECTIONS}
+        except SyncAborted:
+            raise
+        except Exception as e:
+            # Hidden and orphaned section numbers 404, and that's fine. A
+            # section the course links to that would not load is a week of
+            # material this sync knows nothing about.
+            if not is_final(e) and (n in linked
+                                    or not isinstance(e, HttpError)):
+                print(f"  ! section {n}: {brief(e)}")
+                report.miss(f"{unit.code} section {n}", e)
+            continue
+        found = find_section_links(page, unit.course_id)
+        linked |= found
+        queue |= {k for k in found if k not in visited and k <= MAX_SECTIONS}
         merge(parse_section_page(page, cfg.base_url), own_number=n)
 
     _add_missing_from_course_map(sess, cfg, unit, infos, pending)
@@ -100,6 +120,8 @@ def _add_missing_from_course_map(sess: MoodleSession, cfg: Config, unit: Unit,
         sesskey = get_sesskey(sess, cfg.base_url)
         cmap = structure.fetch_course_map(sess, cfg.base_url, sesskey,
                                           unit.course_id)
+    except SyncAborted:
+        raise
     except Exception:
         cmap = None
     if not cmap:
@@ -151,82 +173,62 @@ def week_of(infos: dict[int, SectionInfo], number: int, cfg: Config) -> int | No
 
 def _download_activity(sess: MoodleSession, cfg: Config, manifest: Manifest,
                        act: Activity, dest: Path,
-                       videos: list[tuple[str, str]] | None = None) -> list[str]:
-    """Download one activity into dest. Returns list of new file paths.
+                       videos: list[Video] | None = None,
+                       report: Report | None = None) -> list[Result]:
+    """Bring one activity's files up to date. Returns those that were saved.
 
     Recordings are not downloaded; their addresses are collected instead so
     the transcript step can turn them into text.
     """
-    new: list[str] = []
-
-    def is_recording(url: str, name: str = "") -> bool:
-        if cfg.download_videos:
-            return False
-        return captions.is_video_file(url) or captions.is_video_file(name)
-
+    report = report if report is not None else Report()
     if act.mod == "folder":
-        html = sess.get_html(act.url)
-        for name, url in extract_pluginfile_links(html, cfg.base_url):
-            if is_recording(url, name):
-                if videos is not None:
-                    videos.append((name or act.name, url))
-                continue
-            if manifest.has(url):
-                continue
-            resp = sess.get_raw(url)
-            if resp.ok:
-                p = save_response(resp, dest, cfg, manifest, url)
-                if p:
-                    new.append(str(p))
-        return new
+        items = extract_pluginfile_links(sess.get_html(act.url), cfg.base_url)
+    else:
+        items = [(act.name, act.url)]
 
-    if is_recording(act.url, act.name):
-        if videos is not None:
-            videos.append((act.name, act.url))
-        return new
+    saved: list[Result] = []
+    for name, url in items:
+        # One at a time: a single bad file in a folder used to cost every
+        # file listed after it.
+        got = _try_fetch(sess, cfg, manifest, name or act.name, url, dest,
+                         report)
+        if got.video and videos is not None:
+            videos.append((name or act.name, *got.video))
+        if got.path:
+            saved.append(got)
+    return saved
 
-    # resource / pluginfile
-    if manifest.has(act.url):
-        return new
-    resp = sess.get_raw(act.url)
-    if not resp.ok:
-        print(f"    ! HTTP {resp.status} for {act.name}")
-        return new
-    ctype = resp.headers.get("content-type", "")
-    if "text/html" in ctype:
-        # resource rendered as an embed page - find the real file link inside
-        links = extract_pluginfile_links(resp.text(), cfg.base_url)
-        if not links:
-            return new
-        _, file_url = links[0]
-        if is_recording(file_url, act.name):
-            if videos is not None:
-                videos.append((act.name, file_url))
-            return new
-        if manifest.has(file_url):
-            existing = manifest.data[manifest.key(file_url)]["path"]
-            manifest.add(act.url, Path(existing), 0)  # remember the view url too
-            return new
-        resp = sess.get_raw(file_url)
-        if not resp.ok:
-            return new
-        p = save_response(resp, dest, cfg, manifest, file_url)
-        if p:
-            manifest.add(act.url, p, 0)
-            new.append(str(p))
-        return new
 
-    p = save_response(resp, dest, cfg, manifest, act.url)
-    if p:
-        new.append(str(p))
-    return new
+def _try_fetch(sess: MoodleSession, cfg: Config, manifest: Manifest,
+               name: str, url: str, dest: Path, report: Report) -> Result:
+    """Fetch one file; a failure is noted against it and goes no further."""
+    try:
+        return fetch_file(sess, cfg, manifest, url, dest)
+    except SyncAborted:
+        raise
+    except Exception as e:
+        print(f"    ! {name}: {brief(e)}")
+        # A dead link is the unit's to fix. Counting it as a failure would
+        # leave every later sync reading "1 item could not be fetched".
+        if not is_final(e):
+            report.miss(name, e)
+        return Result()
+
+
+def _announce(cfg: Config, got: Result) -> None:
+    print(f"    + {_rel(cfg, got.path)}")
+    if got.updated:
+        print("      Staff replaced this file on Moodle. This is the new "
+              "version; your earlier copy is untouched.")
 
 
 def _sync_assessments(sess: MoodleSession, cfg: Config, manifest: Manifest,
                       unit: Unit,
                       assessments: list[tuple[Activity, str]],
-                      collected: list[notes.Assessment] | None = None) -> int:
+                      collected: list[notes.Assessment] | None = None,
+                      report: Report | None = None) -> int:
     """Download assignment briefs and write an index of all assessments."""
+    report = report if report is not None else Report()
     if not cfg.assignments_folder or not assessments:
         return 0
 
@@ -256,21 +258,23 @@ def _sync_assessments(sess: MoodleSession, cfg: Config, manifest: Manifest,
         if act.mod == "assign":
             try:
                 html = sess.get_html(act.url)
+            except SyncAborted:
+                raise
             except Exception as e:
-                print(f"    ! {act.name}: {e}")
+                print(f"    ! {act.name}: {brief(e)}")
+                if not is_final(e):
+                    report.miss(act.name, e)
                 html = ""
             m = _DUE_RE.search(html)
             due = m.group(1).strip() if m else ""
             dest = assign_root / sanitize(act.name)
-            for _, url in extract_pluginfile_links(html, cfg.base_url):
-                if not _ASSIGN_FILE_RE.search(url) or manifest.has(url):
+            for name, url in extract_pluginfile_links(html, cfg.base_url):
+                if not _ASSIGN_FILE_RE.search(url):
                     continue
-                resp = sess.get_raw(url)
-                if resp.ok:
-                    p = save_response(resp, dest, cfg, manifest, url)
-                    if p:
-                        print(f"    + {_rel(cfg, p)}")
-                        total_new += 1
+                got = _try_fetch(sess, cfg, manifest, name, url, dest, report)
+                if got.path:
+                    _announce(cfg, got)
+                    total_new += 1
         index_lines.append(f"[{act.mod}] {act.name}")
         if due:
             index_lines.append(f"    Due: {due}")
@@ -301,19 +305,22 @@ def _rel(cfg: Config, path) -> str:
 
 def sync_unit(sess: MoodleSession, cfg: Config, manifest: Manifest,
               unit: Unit, cancel=None,
-              yt_budget: YouTubeBudget | None = None) -> int:
+              yt_budget: YouTubeBudget | None = None,
+              report: Report | None = None) -> int:
+    report = report if report is not None else Report()
     print(f"\n=== {unit.code} "
           f"({cfg.base_url}/course/view.php?id={unit.course_id}) ===")
     pending: dict[int, list[str]] = {}
-    infos = crawl_sections(sess, cfg, unit, pending)
+    infos = crawl_sections(sess, cfg, unit, pending, report)
     if not infos:
         print("  ! No sections found - the page layout may be unusual.")
+        report.miss(unit.code, "the course page had no sections on it")
         return 0
 
     total_new = 0
     assessments: list[tuple[Activity, str]] = []
     week_links: dict[int, list[tuple[str, str]]] = {}
-    week_videos: dict[int, list[tuple[str, str]]] = {}
+    week_videos: dict[int, list[Video]] = {}
     for n in sorted(infos):
         info = infos[n]
         files = [a for a in info.activities
@@ -330,7 +337,7 @@ def sync_unit(sess: MoodleSession, cfg: Config, manifest: Manifest,
                     # A page or link activity is often just a wrapper around
                     # an embedded recording - open it and take what is inside.
                     if a.mod in ("page", "url"):
-                        collected += _open_page(sess, a)
+                        collected += _open_page(sess, a, report=report)
                 week_links.setdefault(wk, []).extend(collected)
         if not files:
             continue
@@ -346,34 +353,44 @@ def sync_unit(sess: MoodleSession, cfg: Config, manifest: Manifest,
         print(f"  [{label}] {info.title} - {len(files)} item(s)")
         for act in files:
             _check(cancel)
-            found_videos: list[tuple[str, str]] = []
+            found_videos: list[Video] = []
             try:
                 new = _download_activity(sess, cfg, manifest, act, dest,
-                                         found_videos)
+                                         found_videos, report)
+            except SyncAborted:
+                raise
             except Exception as e:
-                print(f"    ! {act.name}: {e}")
+                print(f"    ! {act.name}: {brief(e)}")
+                if not is_final(e):
+                    report.miss(act.name, e)
                 continue
             if found_videos and week is not None:
                 week_videos.setdefault(week, []).extend(found_videos)
-            for p in new:
-                print(f"    + {_rel(cfg, p)}")
+            for got in new:
+                _announce(cfg, got)
             total_new += len(new)
 
     found: list[notes.Assessment] = []
     try:
         total_new += _sync_assessments(sess, cfg, manifest, unit, assessments,
-                                       found)
+                                       found, report)
+    except SyncAborted:
+        raise
     except Exception as e:
-        print(f"  ! assessments: {e}")
+        print(f"  ! assessments: {brief(e)}")
+        report.miss(f"{unit.code} assignments", e)
 
     no_captions: dict[int, list[tuple[str, str]]] = {}
     if cfg.transcripts:
         try:
             total_new += _sync_transcripts(sess, cfg, manifest, unit,
                                            week_links, no_captions,
-                                           week_videos, yt_budget)
+                                           week_videos, yt_budget, cancel)
+        except SyncAborted:
+            raise
         except Exception as e:
-            print(f"  ! transcripts: {e}")
+            print(f"  ! transcripts: {brief(e)}")
+            report.miss(f"{unit.code} transcripts", e)
 
     _report_skipped(no_captions)
 
@@ -391,12 +408,13 @@ def sync_unit(sess: MoodleSession, cfg: Config, manifest: Manifest,
             for p in written:
                 print(f"    ~ {_rel(cfg, p)}")
         except Exception as e:
-            print(f"  ! weekly notes: {e}")
+            print(f"  ! weekly notes: {brief(e)}")
     return total_new
 
 
 def _open_page(sess: MoodleSession, act: Activity, depth: int = 0,
-               seen: set[str] | None = None) -> list[tuple[str, str]]:
+               seen: set[str] | None = None,
+               report: Report | None = None) -> list[tuple[str, str]]:
     """Recordings reached through a Moodle activity.
 
     A page or link activity is often just a wrapper: the page holds an
@@ -408,9 +426,24 @@ def _open_page(sess: MoodleSession, act: Activity, depth: int = 0,
     if depth > MAX_FOLLOW_DEPTH or act.url in seen:
         return []
     seen.add(act.url)
+    if "/mod/resource/" in act.url:
+        # Usually a file, not a page. Opening it as one would fetch the whole
+        # of it - possibly the video itself - to look for links inside.
+        head = sess.head(act.url)
+        if head is None or "text/html" not in head.headers.get(
+                "content-type", ""):
+            return []
+    elsewhere = "/mod/url/" in act.url  # may lead to any site on the web
     try:
-        html = sess.get_html(act.url)
-    except Exception:
+        html = sess.get_html(act.url, may_leave=elsewhere)
+    except SyncAborted:
+        raise
+    except Exception as e:
+        # Some reading-list link being down is nothing to report; a Moodle
+        # page that would not load may have had this week's lecture on it.
+        if report is not None and not elsewhere and not is_final(e):
+            print(f"    ! {act.name}: {brief(e)}")
+            report.miss(act.name, e)
         return []
 
     found = extract_media_urls(html)
@@ -424,7 +457,8 @@ def _open_page(sess: MoodleSession, act: Activity, depth: int = 0,
             nxt = m.group(1).replace("&amp;", "&")
             if nxt not in seen:
                 out += _open_page(sess, Activity(name=act.name, url=nxt,
-                                                 mod="page"), depth + 1, seen)
+                                                 mod="page"), depth + 1, seen,
+                                  report)
     return out
 
 
@@ -432,8 +466,9 @@ def _sync_transcripts(sess: MoodleSession, cfg: Config, manifest: Manifest,
                       unit: Unit,
                       week_links: dict[int, list[tuple[str, str]]],
                       no_captions: dict[int, list[tuple[str, str]]],
-                      week_videos: dict[int, list[tuple[str, str]]] | None = None,
-                      yt_budget: YouTubeBudget | None = None) -> int:
+                      week_videos: dict[int, list[Video]] | None = None,
+                      yt_budget: YouTubeBudget | None = None,
+                      cancel=None) -> int:
     """Save captions for the week's recordings as readable transcripts.
 
     Recordings that turn out to have no captions are reported back so the
@@ -454,10 +489,17 @@ def _sync_transcripts(sess: MoodleSession, cfg: Config, manifest: Manifest,
             key = f"transcript:{ids[1] if ids else vid}"
             if manifest.has(key):
                 continue
+            _check(cancel)
             if ids:
                 if panopto is None:
                     panopto = captions.PanoptoClient(sess)
-                got, why = panopto.transcript(*ids)
+                try:
+                    got, why = panopto.transcript(*ids)
+                except Exception as e:
+                    # One recording's trouble. It used to end the transcript
+                    # pass for the whole unit.
+                    print(f"    ! {label}: {brief(e)}")
+                    got, why = None, captions.ERROR
                 if not got:
                     no_captions.setdefault(week, []).append(
                         (label, url, why))
@@ -482,7 +524,7 @@ def _sync_transcripts(sess: MoodleSession, cfg: Config, manifest: Manifest,
                         text = summariser.transcribe_youtube(url)
                         source = "YouTube (read by AI)"
                     except ai.AIError as e:
-                        print(f"    ! {title}: {e}")
+                        print(f"    ! {title}: {brief(e)}")
                 if not text:
                     no_captions.setdefault(week, []).append(
                         (label, url, reason))
@@ -492,7 +534,7 @@ def _sync_transcripts(sess: MoodleSession, cfg: Config, manifest: Manifest,
                 try:
                     summary = summariser.summarise(title, text)
                 except ai.AIError as e:
-                    print(f"    ! summary for {title}: {e}")
+                    print(f"    ! summary for {title}: {brief(e)}")
             path = captions.save_transcript(dest, title, source, url, text,
                                             summary, cfg.note_formats)
             manifest.add(key, path, path.stat().st_size)
@@ -500,7 +542,7 @@ def _sync_transcripts(sess: MoodleSession, cfg: Config, manifest: Manifest,
             new += 1
 
     new += _transcribe_moodle_videos(sess, cfg, manifest, unit, summariser,
-                                     no_captions, week_videos or {})
+                                     no_captions, week_videos or {}, cancel)
 
     # Transcripts saved before the AI was configured, or while the allowance
     # was used up, still deserve a summary.
@@ -516,11 +558,11 @@ def _sync_transcripts(sess: MoodleSession, cfg: Config, manifest: Manifest,
                     body = path.read_text(encoding="utf-8")
                     summary = summariser.summarise(path.stem, body)
                 except ai.QuotaExhausted as e:
-                    print(f"    ! {e}")
+                    print(f"    ! {brief(e)}")
                     waiting += 1
                     continue
                 except (OSError, ai.AIError) as e:
-                    print(f"    ! summary for {path.stem}: {e}")
+                    print(f"    ! summary for {path.stem}: {brief(e)}")
                     continue
                 if summary:
                     captions.add_summary(path, summary, cfg.note_formats)
@@ -558,8 +600,8 @@ def _transcribe_moodle_videos(sess: MoodleSession, cfg: Config,
                               manifest: Manifest, unit: Unit,
                               summariser: "ai.Summariser",
                               no_captions: dict,
-                              week_videos: dict[int, list[tuple[str, str]]]
-                              ) -> int:
+                              week_videos: dict[int, list[Video]],
+                              cancel=None) -> int:
     """Handle recordings Moodle hosts itself.
 
     These carry no caption API. If staff attached a subtitle file we use it;
@@ -569,23 +611,27 @@ def _transcribe_moodle_videos(sess: MoodleSession, cfg: Config,
     new = 0
     for week, items in sorted(week_videos.items()):
         dest = week_dir(cfg, unit.code, week)
-        for name, url in items:
+        for name, url, page in items:
             key = f"transcript:moodle:{url.split('?')[0]}"
-            if manifest.has(key):
+            if manifest.find(key):
                 continue
+            _check(cancel)
             title = Path(name).stem or "Recording"
             text = ""
 
             # 1. a subtitle file published beside the recording
             try:
-                page_html = sess.get_html(url) if "/mod/" in url else ""
-            except Exception:
-                page_html = ""
-            for track in captions.caption_track_urls(page_html, cfg.base_url):
-                r = sess.get_raw(track)
-                if r.ok and len(r.text()) > 50:
-                    text = captions.vtt_to_text(r.text())
-                    break
+                page_html = sess.get_html(page) if page else ""
+                for track in captions.caption_track_urls(page_html,
+                                                         cfg.base_url):
+                    r = sess.get_raw(track)
+                    if r.ok and len(r.text()) > 50:
+                        text = captions.vtt_to_text(r.text())
+                        break
+            except SyncAborted:
+                raise
+            except Exception as e:
+                print(f"    ! {title}: subtitles: {brief(e)}")
 
             # 2. otherwise let the AI listen to it
             why = captions.NONE
@@ -595,6 +641,10 @@ def _transcribe_moodle_videos(sess: MoodleSession, cfg: Config,
                     # Gemini has it. Reporting "no captions" here would read
                     # as final when switching provider would fetch it.
                     why = captions.NO_READER
+                elif manifest.gave_up(key):
+                    # Tried within the day. Trying again every three hours
+                    # would download the whole recording eight times over.
+                    why = manifest.gave_up(key)
                 else:
                     try:
                         text = _ai_read_video(sess, cfg, summariser, url)
@@ -603,9 +653,17 @@ def _transcribe_moodle_videos(sess: MoodleSession, cfg: Config,
                         # captions" here would retire a recording that a later
                         # sync can still read.
                         why = captions.BLOCKED
-                        print(f"    ! {title}: {e}")
-                    except (ai.AIError, OSError) as e:
-                        print(f"    ! {title}: {e}")
+                        print(f"    ! {title}: {brief(e)}")
+                    except SyncAborted:
+                        raise
+                    except _TooBig as e:
+                        why = captions.TOO_BIG
+                        print(f"    ! {title}: {brief(e)}")
+                    except Exception as e:
+                        why = captions.ERROR
+                        print(f"    ! {title}: {brief(e)}")
+                    if not text and why != captions.BLOCKED:
+                        manifest.give_up(key, why)
             if not text:
                 no_captions.setdefault(week, []).append(
                     (name, url, why))
@@ -616,7 +674,7 @@ def _transcribe_moodle_videos(sess: MoodleSession, cfg: Config,
                 try:
                     summary = summariser.summarise(title, text)
                 except ai.AIError as e:
-                    print(f"    ! summary for {title}: {e}")
+                    print(f"    ! summary for {title}: {brief(e)}")
             path = captions.save_transcript(dest, title, "Moodle recording",
                                             url, text, summary,
                                             cfg.note_formats)
@@ -626,18 +684,30 @@ def _transcribe_moodle_videos(sess: MoodleSession, cfg: Config,
     return new
 
 
+class _TooBig(RuntimeError):
+    """A recording over the size the AI is allowed to be given."""
+
+
 def _ai_read_video(sess: MoodleSession, cfg: Config,
                    summariser: "ai.Summariser", url: str) -> str:
     """Fetch a recording to a temporary file just long enough to read it."""
+    def check_size(n_bytes: int) -> None:
+        size_mb = n_bytes / (1024 * 1024)
+        if size_mb > cfg.max_transcribe_mb:
+            raise _TooBig(f"recording is {size_mb:.0f} MB - over the "
+                          f"{cfg.max_transcribe_mb} MB limit, skipped")
+
+    # Ask before fetching: a two-hour lecture used to be downloaded whole on
+    # every sync in order to find out that it was too big.
+    head = sess.head(url)
+    length = head.headers.get("content-length", "") if head and head.ok else ""
+    if length.isdigit():
+        check_size(int(length))
     resp = sess.get_raw(url)
     if not resp.ok:
-        return ""
+        raise HttpError(url, resp.status)
     blob = resp.body()
-    size_mb = len(blob) / (1024 * 1024)
-    if size_mb > cfg.max_transcribe_mb:
-        print(f"    ! recording is {size_mb:.0f} MB - over the "
-              f"{cfg.max_transcribe_mb} MB limit, skipped")
-        return ""
+    check_size(len(blob))
     suffix = Path(urlparse(url).path).suffix or ".mp4"
     tmp = Path(tempfile.gettempdir()) / f"moodle-dl-media{suffix}"
     try:
@@ -678,7 +748,7 @@ def _write_week_notes(cfg: Config, unit: Unit,
     return written
 
 
-class Cancelled(RuntimeError):
+class Cancelled(SyncAborted):
     """Raised when the user asks a running sync to stop."""
 
 
@@ -691,22 +761,31 @@ def _check(cancel) -> None:
 
 def sync(cfg: Config, headful: bool = False,
          only_units: list[str] | None = None,
-         background: bool = False, cancel=None) -> None:
+         background: bool = False, cancel=None) -> Report | None:
     """Run one sync. `background` adds a desktop notification on new files,
-    since an unattended run has no console for the user to read."""
+    since an unattended run has no console for the user to read.
+
+    Returns what happened, or None if there was no run to speak of."""
     if not lock.acquire("sync"):
         print("Another sync is already running - skipping this one.")
-        return
+        return None
     try:
-        new_files = _sync_locked(cfg, headful, only_units, cancel)
-        history.record("ok", new_files)
+        report = _sync_locked(cfg, headful, only_units, cancel)
+        new_files = report.new
+        if report.missed:
+            what, _why = report.missed[0]
+            history.record("partial", new_files, detail=what,
+                           missed=len(report.missed))
+        else:
+            history.record("ok", new_files)
         if background and new_files:
             notify(f"{new_files} new file{'s' if new_files != 1 else ''} "
                    "downloaded", f"Saved under {cfg.root_dir.name}.")
+        return report
     except Cancelled:
         print("\nStopped at your request. Anything already downloaded is kept.")
         history.record("cancelled")
-        return
+        return None
     except LoginRequired as e:
         history.record("login-needed", detail=str(e))
         raise
@@ -718,14 +797,19 @@ def sync(cfg: Config, headful: bool = False,
 
 
 def _sync_locked(cfg: Config, headful: bool,
-                 only_units: list[str] | None, cancel=None) -> int:
+                 only_units: list[str] | None, cancel=None) -> Report:
     manifest = Manifest(cfg.manifest_path)
+    report = Report()
 
     # Before anything is fetched: repair names that an earlier version saved
     # with a mangled separator. Doing it here rather than on download means the
     # files already sitting in the folder stop failing the user's cloud sync.
     for old, new in repair_names(cfg.root_dir, manifest):
         print(f"Renamed a file with a broken name: {old.name} -> {new.name}")
+    lost = captions.forget_overwritten(manifest)
+    if lost:
+        print(f"{lost} transcript(s) had been overwritten by another recording "
+              "with the same title - fetching them again.")
 
     with MoodleSession(cfg, headful=headful) as sess:
         if cfg.course_selection == "starred":
@@ -742,18 +826,37 @@ def _sync_locked(cfg: Config, headful: bool,
             units = [u for u in units if u.code.upper() in wanted]
         if not units:
             print("No units to sync - check your config.yaml.")
-            return 0
+            return report
         init_folders(cfg, units)
         print(f"Saving files to: {cfg.root_dir}")
 
-        total = 0
         yt_budget = YouTubeBudget(cfg.max_youtube_per_sync)
-        for unit in units:
-            _check(cancel)
-            total += sync_unit(sess, cfg, manifest, unit, cancel, yt_budget)
+        broken: list[Exception] = []
+        try:
+            for unit in units:
+                _check(cancel)
+                try:
+                    report.new += sync_unit(sess, cfg, manifest, unit, cancel,
+                                            yt_budget, report)
+                except SyncAborted:
+                    raise
+                except Exception as e:
+                    # One unit that will not open - an enrolment that ended,
+                    # say - used to keep every unit after it from syncing.
+                    print(f"  ! {unit.code} could not be synced: {brief(e)}")
+                    report.miss(unit.code, e)
+                    broken.append(e)
+        finally:
+            manifest.save()  # when each file was last asked about
+        if len(broken) == len(units):
+            raise broken[0]  # nothing worked: that is a failure, not a gap
         # Refresh the stored session after real work, so the next run starts
         # from a session that is minutes old rather than days old.
         sess.refresh_saved_session()
-    print(f"\nDone. {total} new file(s) downloaded.")
-    return total
-
+    print(f"\nDone. {report.new} new file(s) downloaded.")
+    if report.missed:
+        print(f"{len(report.missed)} item(s) could not be fetched this time. "
+              "The next sync tries them again:")
+        for what, why in report.missed[:20]:
+            print(f"  - {what}: {why}")
+    return report

@@ -2,7 +2,7 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
-![version](https://img.shields.io/badge/version-0.6.1-blue)
+![version](https://img.shields.io/badge/version-0.7.0-blue)
 ![platform](https://img.shields.io/badge/Windows-one%20file%2C%20no%20install-success)
 ![python](https://img.shields.io/badge/python-3.10%2B-blue)
 ![license](https://img.shields.io/badge/license-MIT-green)
@@ -28,14 +28,17 @@ You click once. From then on, this happens on its own:
 | :-- | :-- | :-- |
 | 📂 **Files** | Every slide, worksheet, reading and solution, filed into `Week 00` – `Week 12` | none |
 | 🕐 **Late files** | Tutorial solutions posted three days after class arrive by themselves | none |
+| ♻️ **Corrected files** | When staff replace a file, the new version arrives beside yours, dated: `Lecture 3 (updated 2027-03-08).pdf` | none |
 | 📝 **Assignments** | Briefs and rubrics per assignment, plus an index of every assessment with due dates | none |
 | 🎧 **Transcripts** | Lecture recordings turned into readable text — no video downloaded | none |
 | 🗒️ **Weekly notes** | A `Week NN Summary` telling you **what happened this week** — what landed, what was recorded, what's due next | none |
 | 🤖 **AI summaries** | A revision-ready summary on top of each transcript | one API key ([see below](#ai-summaries--optional)) |
 | 🔒 **Your password** | Never seen by the app. Login happens on Monash's own page | none |
 
-**Nothing is ever downloaded twice.** Delete a file by accident and it comes
-back next sync. Move the app and your settings follow.
+**Nothing is downloaded twice, and nothing of yours is overwritten.** Delete a
+file by accident and it comes back next sync. Highlight a PDF and your copy
+stays as you left it, even when staff publish a new version. Move the app and
+your settings follow.
 
 ---
 
@@ -47,7 +50,9 @@ flowchart LR
     B --> C[Crawls every<br/>section + subsection]
     C --> D{Seen this<br/>file before?}
     D -- no --> E[Download into<br/>the right week]
-    D -- yes --> F[Skip]
+    D -- yes --> F{Replaced<br/>since?}
+    F -- no --> K[Skip]
+    F -- yes --> E
     C --> G[Finds recordings<br/>4 ways staff post them]
     G --> H[Captions → text]
     H --> I[Week note<br/>+ optional AI summary]
@@ -186,6 +191,7 @@ tells you whether it is worth waiting for:
 | only Gemini can watch a recording itself | no captions, and your AI provider can't watch video | no — but switching to Gemini fetches it |
 | the platform is rate-limiting us | YouTube blocked our address for now | yes, next sync |
 | could not be reached | network or platform hiccup | yes, next sync |
+| too large for the AI to read | no captions, and over the `max_transcribe_mb` limit | no — but raising the limit fetches it |
 | needs you to sign in to the video platform | Panopto wants one more sign-on | yes, next sync |
 | queued for the next sync | held back on purpose, to stay under YouTube's limits | yes, next sync |
 
@@ -231,6 +237,11 @@ Add a pattern to `section_patterns` in `config.yaml`.
 **Files went into `_Other/`.**
 That section's title matched no week pattern — same fix as above.
 
+**It says "not fetched - will retry".**
+The sync finished, but some items did not come through - usually a dropped
+connection. The log names them, and the next sync tries them again. There is
+nothing you need to do.
+
 **I moved the exe and auto-sync stopped.**
 Turn Auto-sync off and on again to re-register the new location.
 
@@ -248,7 +259,8 @@ Requires Python 3.10+.
 pip install -r requirements.txt
 python run.py            # GUI
 python run.py sync       # headless sync, for cron or Task Scheduler
-python tests/uat.py      # 66 acceptance checks — no network, touches nothing real
+python tests/uat.py      # 120 acceptance checks — no network, touches nothing real
+python tests/e2e.py      # whole syncs against a pretend Moodle, in a real browser
 ```
 
 It drives a real browser through Playwright, using system Edge or Chrome when

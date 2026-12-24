@@ -10,7 +10,6 @@ config.yaml
 # build artifacts
 build/
 dist/
-*.spec
 
 __pycache__/
 *.pyc

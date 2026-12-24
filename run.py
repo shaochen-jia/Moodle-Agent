@@ -20,6 +20,7 @@ from moodle_dl.config import default_config_path as config_path_for
 from moodle_dl.config import load_config
 from moodle_dl.folders import init_folders
 from moodle_dl.main import sync
+from moodle_dl.report import brief
 from moodle_dl.setup_wizard import run_setup
 
 
@@ -129,7 +130,7 @@ def _try_sync(cfg) -> None:
     try:
         sync(cfg)
     except Exception as e:
-        print(f"\nSomething went wrong: {e}")
+        print(f"\nSomething went wrong: {brief(e)}")
         print("Try again; if it keeps failing, report it on GitHub.")
 
 
@@ -160,12 +161,19 @@ def autosync_loop(config_path: Path) -> int:
     if not lock.acquire("autosync"):
         return 0  # another loop is already running
     try:
+        quick = 0  # early retries in a row
         while autosync_enabled():
             interval_h = 3.0
             try:
                 cfg = load_config(config_path)
                 interval_h = max(cfg.sync_interval_hours, 0.5)
-                sync(cfg, background=True)
+                report = sync(cfg, background=True)
+                # Something is still missing: come back for it soon, but only
+                # a few times. If it is still failing after that, it is not a
+                # passing fault, and hammering Moodle will not mend it.
+                quick = quick + 1 if report and report.missed else 0
+                if 0 < quick <= 3:
+                    interval_h = min(interval_h, 0.5)
             except LoginRequired:
                 # Nobody was at the keyboard to sign in - check back soon
                 # rather than sitting idle for the full interval.
@@ -232,7 +240,14 @@ def cli() -> int:
         print(f"Folder structure ready under: {cfg.root_dir}")
         return 0
     if args.cmd == "sync":
-        sync(cfg, headful=args.headful, only_units=args.unit)
+        try:
+            sync(cfg, headful=args.headful, only_units=args.unit)
+        except Exception as e:
+            # Already on record for the dashboard. Left to escape, it became a
+            # Python traceback in a dialog box - from a scheduled sync that
+            # nobody had started, every three hours the laptop was offline.
+            print(f"\nSync failed: {brief(e)}", file=sys.stderr)
+            return 1
         return 0
     return 1
 
