@@ -1,12 +1,11 @@
 name: release
 
 # Builds the Windows app and does a real sync with it against a pretend Moodle.
-# On a pull request that is all. On a version tag it is also published - as a
-# pre-release, so "latest" (which the website links to) does not move until
-# somebody has signed in to the real Moodle with it.
+# On a pull request that is all. To publish: Actions, release, "Run workflow".
+# The version comes from moodle_dl/__init__.py. It goes out as a pre-release, so
+# "latest" (which the website links to) does not move until somebody has signed
+# in to the real Moodle with it; then edit the release and untick "pre-release".
 on:
-  push:
-    tags: ["v*"]
   pull_request:
   workflow_dispatch:
 
@@ -31,14 +30,20 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt pyinstaller
 
-      - name: The tag matches the version in the code
-        if: github.ref_type == 'tag'
+      - name: Ready to publish
+        if: github.event_name == 'workflow_dispatch'
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           version=$(python -c "import moodle_dl; print(moodle_dl.__version__)")
-          test "v$version" = "$GITHUB_REF_NAME"
-          grep -q "'FileVersion', '$version'" version_info.txt
-          test -f "docs/releases/$GITHUB_REF_NAME.md"
+          echo "TAG=v$version" >> "$GITHUB_ENV"
+          test "$GITHUB_REF_NAME" = main || { echo "::error::Run this on main"; exit 1; }
+          grep -q "'FileVersion', '$version'" version_info.txt || { echo "::error::version_info.txt is not $version"; exit 1; }
+          test -f "docs/releases/v$version.md" || { echo "::error::docs/releases/v$version.md is missing"; exit 1; }
+          if gh release view "v$version" > /dev/null 2>&1; then
+            echo "::error::v$version is already published - raise the version first"; exit 1
+          fi
 
       - name: Acceptance suite
         run: python tests/uat.py
@@ -60,12 +65,11 @@ jobs:
           if-no-files-found: error
 
       - name: Publish as a pre-release
-        if: github.ref_type == 'tag'
+        if: github.event_name == 'workflow_dispatch'
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" dist/MoodleDownloader.exe \
-            --prerelease --verify-tag \
-            --title "$GITHUB_REF_NAME" \
-            --notes-file "docs/releases/$GITHUB_REF_NAME.md"
+          gh release create "$TAG" dist/MoodleDownloader.exe \
+            --prerelease --target "$GITHUB_SHA" --title "$TAG" \
+            --notes-file "docs/releases/$TAG.md"
