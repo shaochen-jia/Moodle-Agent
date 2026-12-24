@@ -90,7 +90,8 @@ def diagnose(exc: BaseException | str) -> Problem:
 
     if name == "Unreachable" or any(s in low for s in (
             "err_name_not_resolved", "err_internet_disconnected",
-            "err_connection", "err_network", "getaddrinfo",
+            "err_connection", "err_network", "err_empty_response",
+            "err_address_unreachable", "err_timed_out", "getaddrinfo",
             "failed to resolve", "no such host", "stopped answering",
             "econnrefused", "econnreset", "enotfound", "etimedout",
             "eai_again", "enetunreach", "ehostunreach", "socket hang up")):

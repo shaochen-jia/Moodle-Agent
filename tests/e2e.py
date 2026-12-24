@@ -30,6 +30,9 @@ from urllib.parse import parse_qs, quote, unquote, urlparse
 
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
+
+# A Windows console may be unable to print an arrow; that is not a failure
+sys.stdout.reconfigure(errors="replace")
 TMP = Path(tempfile.mkdtemp(prefix="e2e_"))
 os.environ["LOCALAPPDATA"] = str(TMP / "appdata")
 

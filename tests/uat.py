@@ -33,6 +33,9 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
 
+# A Windows console may be unable to print an arrow; that is not a failure
+sys.stdout.reconfigure(errors="replace")
+
 # Redirect the per-user data directory before anything imports it. moodle_dl
 # resolves LOCALAPPDATA at call time, so setting it here is enough to keep the
 # suite out of the real app's lock file, settings and history. Without it, the
