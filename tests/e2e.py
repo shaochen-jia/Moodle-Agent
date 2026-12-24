@@ -61,6 +61,7 @@ class Moodle:
         self.log: list[tuple[str, str]] = []
         self.fail: dict[str, list] = {}        # path fragment -> what to do
         self.head_allowed = True
+        self.head_dropped = False
         self.down = False
         self.signed_out_after = -1             # requests until the session dies
         self.every_time_new: set[str] = set()  # files generated on demand
@@ -133,6 +134,9 @@ class Handler(BaseHTTPRequestHandler):
         path, q = unquote(url.path), parse_qs(url.query)
         SITE.log.append((self.command, path + "?" + url.query))
         if SITE.down:
+            self.close_connection = True
+            return
+        if self.command == "HEAD" and SITE.head_dropped:
             self.close_connection = True
             return
         if self.command == "HEAD" and not SITE.head_allowed:
@@ -498,6 +502,22 @@ def check_source() -> None:
           == ["Formula sheet.pdf", "Lab v2.pdf", "Lecture 1.pdf"],
           (names(c.root_dir / "FIT1001/Week 01"), r))
     SITE.head_allowed = True
+
+    SITE.head_dropped = True
+    c = fresh("headless")
+    run(c)
+    first = names(c.root_dir / "FIT1001/Week 01")
+    data = json.loads((c.root_dir / ".manifest.json").read_text(encoding="utf-8"))
+    for e in data.values():
+        e["checked"] = 0
+    (c.root_dir / ".manifest.json").write_text(json.dumps(data), encoding="utf-8")
+    SITE.log.clear()
+    r = run(c)
+    SITE.head_dropped = False
+    check("6i nor is one whose firewall drops them mistaken for being offline",
+          len(first) == 3 and getattr(r, "missed", 1) == []
+          and last_run()["status"] == "ok" and SITE.count("HEAD", "") <= 5,
+          (first, r, SITE.count("HEAD", "")))
 
 
 if __name__ == "__main__":

@@ -67,6 +67,7 @@ class MoodleSession:
         self.ctx: BrowserContext | None = None
         self._holds_lock = False
         self._failed_in_a_row = 0
+        self._heads_failed = 0
 
     def __enter__(self) -> "MoodleSession":
         if not lock.acquire("browser"):
@@ -347,20 +348,32 @@ class MoodleSession:
         None if it could not be reached. Asked once, not retried: nobody
         misses anything if this fails, and a real download follows it with
         retries of its own.
+
+        Nor does it count towards giving up on Moodle. A firewall may drop
+        this kind of request and let every other through; then the app stops
+        asking, and only loses the ability to notice replaced files.
         """
+        if self._heads_failed >= GIVE_UP_AFTER:
+            return None
         try:
-            return self._request("head", url, PAGE_TIMEOUT_MS, waits=())
+            resp = self._request("head", url, PAGE_TIMEOUT_MS, waits=(),
+                                 counts=False)
         except SyncAborted:
             raise
         except Exception:
+            self._heads_failed += 1
             return None
+        self._heads_failed = 0
+        return resp
 
     def _request(self, method: str, url: str, timeout_ms: int,
-                 waits: tuple | None = None, theirs: bool = False):
+                 waits: tuple | None = None, theirs: bool = False,
+                 counts: bool = True):
         """One request, retried when the failure looks like a passing one."""
         send = getattr(self.ctx.request, method)
         if waits is None:
             waits = () if theirs else RETRY_WAITS_S
+        counts = counts and not theirs
         for attempt in range(len(waits) + 1):
             last = attempt == len(waits)
             try:
@@ -373,14 +386,15 @@ class MoodleSession:
                     continue
                 # Its own words quote the request, cookies and all
                 e = RequestFailed(f"{brief(e)} ({url.split('?')[0]})")
-                if not theirs:
+                if counts:
                     self._count_failure(e)
                 raise e from None
             if resp.status in HttpError.BUSY and not theirs:
                 if not last:
                     time.sleep(max(waits[attempt], _asked_to_wait(resp)))
                     continue
-                self._count_failure(HttpError(url, resp.status))
+                if counts:
+                    self._count_failure(HttpError(url, resp.status))
                 return resp
             self._failed_in_a_row = 0
             if self._signed_out(url, resp):
